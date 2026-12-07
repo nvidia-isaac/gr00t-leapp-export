@@ -67,7 +67,9 @@ For Jetson Thor, Jetson Orin, DGX Spark, or Docker-based setup, use the platform
 
 ## LEAPP Export
 
-Use `export/export_with_leapp.py` to export a GR00T policy into a LEAPP-generated ONNX package.
+Use [`export/export_with_leapp.py`](export/export_with_leapp.py) to export a GR00T policy into a LEAPP-generated ONNX package.
+
+### Export a Policy
 
 ```bash
 uv run python export/export_with_leapp.py \
@@ -84,11 +86,13 @@ uv run python export/export_with_leapp.py \
     --model_path <path-to-finetuned-checkpoint> \
     --dataset_path <path-to-lerobot-dataset> \
     --embodiment_tag new_embodiment \
-    --joint_config <path-to-joint-config.json>\
+    --joint_config <path-to-joint-config.json> \
     --output_name exported_gr00t
 ```
 
-Choose the G1 joint configuration for the checkpoint's training profile:
+### Choose a Joint Configuration
+
+For custom G1 fine-tunes, choose the joint configuration for the checkpoint's training profile:
 
 | Training profile | Joint configuration |
 | --- | --- |
@@ -111,6 +115,55 @@ For the Arena-based simulation profile, pass:
 --joint_config export/data/g1_sim_joints.json
 ```
 
+### Write a Custom Joint Configuration
+
+For another training profile, create a JSON file with `state` and `action` mappings.
+Each group name must match the dataset's `meta/modality.json`; each list must contain
+one name per element in that group's training order. State and action ordering can
+differ. For example, a two-joint arm could use:
+
+```json
+{
+  "state": {
+    "arm": ["shoulder_joint", "elbow_joint"]
+  },
+  "action": {
+    "arm": ["shoulder_joint", "elbow_joint"]
+  }
+}
+```
+
+Pass its path with `--joint_config <path-to-joint-config.json>`.
+
+For embodiments already in the [built-in joint registry](export/joint_name_parser.py),
+the exporter uses that mapping and ignores `--joint_config`. For other embodiments,
+omitting `--joint_config` generates placeholder names such as `left_arm_0` from
+`meta/modality.json`. This fallback supplies dimensions and placeholder names; it
+does not recover the robot's real joint names.
+
+### Export Options
+
+List the options and defaults without installing GR00T, LEAPP, or GPU dependencies:
+
+```bash
+python export/export_with_leapp.py --help
+```
+
+After environment setup, `uv run python export/export_with_leapp.py --help` also works.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--model_path` | `nvidia/GR00T-N1.7-3B` | Hugging Face model ID or local checkpoint directory. |
+| `--dataset_path` | `<repo>/demo_data/droid_sample` | Local GR00T LeRobot dataset used for tracing. |
+| `--embodiment_tag` | `OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT` | Policy embodiment tag; use `new_embodiment` for custom fine-tunes. |
+| `--video_backend` | `torchcodec` | Video decoding backend for the tracing dataset. |
+| `--output_name` | `exported_gr00t` | Output bundle directory; a parent path is allowed. |
+| `--joint_config` | None | Joint-name JSON for embodiments without a built-in mapping; see [Choose a Joint Configuration](#choose-a-joint-configuration). |
+| `--cuda-capturable` | Off | Rewrite `backbone.onnx` for CUDA graph capture by baking data-dependent `NonZero` outputs as constants. Requires a fixed prompt baked into `preprocess_video`. |
+| `-h`, `--help` | — | Show descriptions, defaults, and config examples, then exit. |
+
+### Validate an Export
+
 Validate an export by comparing the original PyTorch policy against the exported policy:
 
 ```bash
@@ -119,8 +172,6 @@ uv run python export/policy_comparison.py \
     --max_steps 100 \
     --show_plots True
 ```
-
-See [`export/export_with_leapp.py`](export/export_with_leapp.py) for all available export options.
 
 ## Posttrain
 

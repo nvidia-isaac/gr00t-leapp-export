@@ -8,32 +8,80 @@ This module handles exporting the GR00T policy to ONNX format using the leapp
 tracing and export framework.
 """
 
-from utils import get_policy_and_dataset, get_gr00t_input
-from policy_modifications import make_modifications, get_action_traceable
-from cuda_capturable import make_cuda_capturable
-from joint_name_parser import EMBODIMENT_JOINT_REGISTRY, register_embodiment_joints
-import os
-import json
-import gr00t
-import leapp
-from leapp import annotate
-
 import argparse
+import json
+import os
 
-args = argparse.ArgumentParser()
-args.add_argument("--model_path", type=str, default='nvidia/GR00T-N1.7-3B')
-args.add_argument("--dataset_path", type=str, default=os.path.join(os.path.dirname(os.path.dirname(gr00t.__file__)), "demo_data/droid_sample"))
-args.add_argument("--embodiment_tag", type=str, default='OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT')
-args.add_argument("--video_backend", type=str, default='torchcodec')
-args.add_argument("--output_name", type=str, default='exported_gr00t')
-args.add_argument("--joint_config", type=str, default=None,
-                  help="Path to a JSON file with joint names: {state: {group: [names]}, action: {group: [names]}}. "
-                       "Auto-detected from dataset modality.json if not provided.")
-args.add_argument("--cuda-capturable", dest="cuda_capturable", action="store_true",
-                  help="Post-process the exported backbone.onnx into a CUDA-graph-capturable form by "
-                       "baking its data-dependent NonZero (masked_scatter) outputs in as constants. "
-                       "Requires a fixed-prompt export (prompt baked into preprocess_video).")
-args = args.parse_args()
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Export a GR00T policy to a LEAPP ONNX bundle.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=(
+            "Joint configs: export/data/g1_joints.json (physical G1 reference workflow), "
+            "export/data/g1_sim_joints.json (Arena static-apple simulation profile). "
+            "Choose the file matching the checkpoint's training profile. "
+            "Example: --embodiment_tag new_embodiment "
+            "--joint_config export/data/g1_sim_joints.json. "
+            "See README.md for the joint-config JSON format and full examples."
+        ),
+    )
+    parser.add_argument(
+        "--model_path",
+        type=str,
+        default="nvidia/GR00T-N1.7-3B",
+        help="Hugging Face model ID or local checkpoint directory.",
+    )
+    parser.add_argument(
+        "--dataset_path",
+        type=str,
+        default=os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "demo_data",
+            "droid_sample",
+        ),
+        help="Local GR00T LeRobot dataset directory used for tracing.",
+    )
+    parser.add_argument(
+        "--embodiment_tag",
+        type=str,
+        default="OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT",
+        help="Policy embodiment tag; use new_embodiment for custom fine-tunes.",
+    )
+    parser.add_argument(
+        "--video_backend",
+        type=str,
+        default="torchcodec",
+        help="Video decoding backend used to read the tracing dataset.",
+    )
+    parser.add_argument(
+        "--output_name",
+        type=str,
+        default="exported_gr00t",
+        help="Output bundle directory, including an optional parent path.",
+    )
+    parser.add_argument(
+        "--joint_config",
+        type=str,
+        default=None,
+        help=(
+            "Joint-name JSON: {state: {group: [names]}, action: {group: [names]}}. "
+            "Used for embodiments without a built-in joint mapping. "
+            "If omitted, use the built-in mapping or generate placeholder names from "
+            "dataset meta/modality.json. Pass a matching config for real joint names."
+        ),
+    )
+    parser.add_argument(
+        "--cuda-capturable",
+        dest="cuda_capturable",
+        action="store_true",
+        help=(
+            "Post-process backbone.onnx for CUDA graph capture by baking its "
+            "data-dependent NonZero (masked_scatter) outputs in as constants. "
+            "Requires a fixed-prompt export (prompt baked into preprocess_video)."
+        ),
+    )
+    return parser.parse_args(argv)
 
 
 def _auto_joint_config_from_modality(dataset_path: str) -> dict:
@@ -53,12 +101,16 @@ def _auto_joint_config_from_modality(dataset_path: str) -> dict:
     return joints
 
 
-def maybe_register_embodiment_joints(embodiment_tag: str, dataset_path: str, joint_config_path: str = None):
+def maybe_register_embodiment_joints(
+    embodiment_tag: str, dataset_path: str, joint_config_path: str = None
+):
     """Register joint names for embodiment_tag if not already in the registry.
 
     Uses joint_config_path if provided, otherwise auto-detects from dataset modality.json.
     No-op if the embodiment is already registered.
     """
+    from joint_name_parser import EMBODIMENT_JOINT_REGISTRY, register_embodiment_joints
+
     tag = embodiment_tag.lower()
     if tag in EMBODIMENT_JOINT_REGISTRY:
         return
@@ -79,11 +131,13 @@ def _split_leapp_output_path(output_name: str) -> tuple[str, str]:
     normalized_output = os.path.normpath(os.path.expanduser(output_name))
     save_path, graph_name = os.path.split(normalized_output)
     if not graph_name:
-        raise ValueError(f"--output_name must include a directory or model name, got: {output_name}")
+        raise ValueError(
+            f"--output_name must include a directory or model name, got: {output_name}"
+        )
     return save_path or ".", graph_name
 
 
-def export_gr00t_with_leapp(policy, data, output_name='exported_gr00t', cuda_capturable=False):
+def export_gr00t_with_leapp(policy, data, output_name="exported_gr00t", cuda_capturable=False):
     """
     Export GR00T policy using leapp framework.
 
@@ -94,19 +148,24 @@ def export_gr00t_with_leapp(policy, data, output_name='exported_gr00t', cuda_cap
         cuda_capturable: If True, rewrite the exported backbone.onnx into a
             CUDA-graph-capturable form (bakes its NonZero outputs in as constants).
     """
+    # Load export dependencies only when exporting; CLI help needs only the standard library.
+    import leapp
+    from leapp import annotate
+    from policy_modifications import get_action_traceable, make_modifications
+
     # Apply modifications to make policy traceable
     policy = make_modifications(policy)
 
     # Configure backbone export
     policy.model.backbone.forward = annotate._method(
-        node_name='backbone',
-        export_with='onnx-torchscript',
+        node_name="backbone",
+        export_with="onnx-torchscript",
     )(policy.model.backbone.forward)
 
     # Configure action head export
     policy.model.action_head.get_action = annotate._method(
-        node_name='action_head',
-        export_with='onnx',
+        node_name="action_head",
+        export_with="onnx",
     )(policy.model.action_head.get_action)
 
     save_path, graph_name = _split_leapp_output_path(output_name)
@@ -117,9 +176,11 @@ def export_gr00t_with_leapp(policy, data, output_name='exported_gr00t', cuda_cap
     leapp.stop()
 
     # Compile and export
-    leapp.compile_graph(validate=False) # validate with comparison script
+    leapp.compile_graph(validate=False)  # validate with comparison script
 
     if cuda_capturable:
+        from cuda_capturable import make_cuda_capturable
+
         make_cuda_capturable(os.path.join(save_path, graph_name))
 
     print(f"Export completed: {os.path.join(save_path, graph_name)}")
@@ -127,18 +188,27 @@ def export_gr00t_with_leapp(policy, data, output_name='exported_gr00t', cuda_cap
 
 def main():
     """Main entry point for export."""
+    args = _parse_args()
+
+    # Parse help and argument errors before importing the model stack.
+    from utils import get_gr00t_input, get_policy_and_dataset
+
     maybe_register_embodiment_joints(args.embodiment_tag, args.dataset_path, args.joint_config)
 
     # Load policy and dataset
-    policy, dataset = get_policy_and_dataset(model_path = args.model_path,
-                                            dataset_path = args.dataset_path,
-                                            embodiment_tag = args.embodiment_tag, video_backend = args.video_backend)
+    policy, dataset = get_policy_and_dataset(
+        model_path=args.model_path,
+        dataset_path=args.dataset_path,
+        embodiment_tag=args.embodiment_tag,
+        video_backend=args.video_backend,
+    )
 
     # Get sample input data
     data = get_gr00t_input(dataset, policy, step_index=0, step=None)
     # Export
-    export_gr00t_with_leapp(policy, data, output_name=args.output_name,
-                            cuda_capturable=args.cuda_capturable)
+    export_gr00t_with_leapp(
+        policy, data, output_name=args.output_name, cuda_capturable=args.cuda_capturable
+    )
 
 
 if __name__ == "__main__":
