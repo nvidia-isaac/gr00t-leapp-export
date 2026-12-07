@@ -120,7 +120,7 @@ uv run python export/policy_comparison.py \
     --show_plots True
 ```
 
-See [`export/README.md`](export/README.md) for more export options and task-specific examples.
+See [`export/export_with_leapp.py`](export/export_with_leapp.py) for all available export options.
 
 ## Posttrain
 
